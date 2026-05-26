@@ -1,0 +1,14 @@
+# Editor
+.vscode/
+
+# Python
+__pycache__/
+*.pyc
+
+# Local backups created during setup
+*.bak
+*.bak.*
+
+# Runtime state (lives in ~/.claude, never in the repo)
+session-status.json
+cc_status_widget_pos.json

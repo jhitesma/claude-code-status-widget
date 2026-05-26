@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "SessionStart": [
+      { "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py session_start" } ] }
+    ],
+    "UserPromptSubmit": [
+      { "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py working" } ] }
+    ],
+    "PreToolUse": [
+      { "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py working" } ] }
+    ],
+    "PostToolUse": [
+      { "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py working" } ] }
+    ],
+    "Notification": [
+      { "matcher": "permission_prompt", "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py waiting_approval" } ] },
+      { "matcher": "idle_prompt", "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py idle" } ] }
+    ],
+    "Stop": [
+      { "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py done" } ] }
+    ],
+    "SessionEnd": [
+      { "hooks": [ { "type": "command", "command": "python3 ~/.claude/cc_status_hook.py session_end" } ] }
+    ]
+  }
+}
