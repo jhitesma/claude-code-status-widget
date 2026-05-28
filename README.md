@@ -11,12 +11,13 @@ No sound — purely visual, and it stays put until a session changes state.
 ├──────────────────────────────┤
 │ 🔴 api-server                 │  NEEDS APPROVAL   (pulsing)
 │    NEEDS APPROVAL          4s │
+│    ███████████████░  178k/200k│  ← context bar (red, nearly full)
 │ 🟢 web-frontend               │  DONE — your turn
 │    DONE — your turn       40s │
+│    ████████████░░░░░  132k/200k│
 │ 🔵 data-pipeline              │  working…
 │    working…                8s │
-│ 🟡 infra-scripts              │  idle
-│    idle                  2m   │
+│    ████░░░░░░░░░░░░░   46k/200k│
 └──────────────────────────────┘
 ```
 
@@ -28,6 +29,33 @@ No sound — purely visual, and it stays put until a session changes state.
 | 🔵 blue | working… | Actively running — leave it alone |
 
 Rows that need you sort to the top, and red rows pulse to catch your eye.
+
+Each row also carries a **context-fullness bar** showing how full that session's
+context window is (prompt tokens vs. the model's limit). The bar is blue under
+60%, amber past 60%, and red past 85% — a glance tells you which session is
+heading toward a compaction. The token count comes straight from the session
+transcript, so there are no extra dependencies or network calls.
+
+### Window size (1M vs 200k)
+
+The limit is guessed from the model the transcript records:
+
+- **Opus 4.8** → 1M (it's offered only as a 1M-context model)
+- **Sonnet / Haiku** → 200k (Sonnet's separate 1M variant can't be told apart
+  from the 200k default in the transcript, so it assumes 200k)
+
+If a guess is wrong for you — e.g. you run Sonnet on its 1M variant — set an
+explicit override that wins over the guess:
+
+```bash
+echo '{"context_limit": 1000000}' > ~/.claude/cc_status_config.json
+```
+
+Both the hook and the widget read this file live, so it takes effect with **no
+settings change and no agent restart** — just relaunch the widget. (`CC_CONTEXT_LIMIT`
+in the hook environment works too and takes precedence.) As a final safety net,
+any session whose tokens exceed the assumed limit is bumped to 1M automatically,
+so the bar never falsely pins at 100%.
 
 ## How it works
 

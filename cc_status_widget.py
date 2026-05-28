@@ -30,9 +30,9 @@ import tkinter.font as tkfont
 
 STATE = pathlib.Path(os.path.expanduser("~/.claude/session-status.json"))
 POS = pathlib.Path(os.path.expanduser("~/.claude/cc_status_widget_pos.json"))
+CONFIG = pathlib.Path(os.path.expanduser("~/.claude/cc_status_config.json"))
 
 WIDTH = 320
-ROW_H = 44
 HEADER_H = 34
 PAD = 6
 MARGIN = 24                # gap from screen edge when first placed
@@ -45,6 +45,12 @@ HEADER_BG = "#26262e"
 TEXT = "#ededf0"
 MUTED = "#8a8a96"
 ROW_BG = "#23232b"
+BAR_TRACK = "#33333d"
+
+# context-fullness bar: blue under 60%, amber 60–85%, red above
+BAR_OK = "#4d9fff"
+BAR_WARN = "#ffc24d"
+BAR_FULL = "#ff4d4d"
 
 COLORS = {
     "waiting_approval": "#ff4d4d",
@@ -71,6 +77,35 @@ def fmt_elapsed(seconds):
     if s < 3600:
         return f"{s // 60}m"
     return f"{s // 3600}h{(s % 3600) // 60}m"
+
+
+def fmt_tokens(n):
+    n = int(n)
+    if n < 1000:
+        return str(n)
+    if n < 1_000_000:
+        return f"{n / 1000:.1f}k" if n < 10_000 else f"{n / 1000:.0f}k"
+    return f"{n / 1_000_000:.1f}M"
+
+
+def bar_color(pct):
+    if pct >= 0.85:
+        return BAR_FULL
+    if pct >= 0.60:
+        return BAR_WARN
+    return BAR_OK
+
+
+def limit_for_model(model):
+    """Window guessed from the model name. Opus 4.8 is offered only as a
+    1M-context model; Sonnet/Haiku assume 200k. Returns None if there's no
+    model to go on, so the caller can fall back to the stored value."""
+    m = (model or "").lower()
+    if not m:
+        return None
+    if "[1m]" in m or "opus-4-8" in m:
+        return 1_000_000
+    return 200_000
 
 
 class Widget:
@@ -131,10 +166,13 @@ class Widget:
 
     # ---------- window placement / drag ----------
     def _place_window(self, n_rows):
-        # Each row frame is packed with PAD px of top padding, so a row really
-        # occupies ROW_H + PAD vertically. Count that (plus a PAD bottom margin)
-        # or the last row gets clipped.
-        h = HEADER_H + (n_rows * (ROW_H + PAD) if n_rows else 56) + PAD
+        # Rows size themselves to their content (no fixed ROW_H), so measure the
+        # real required height after layout instead of guessing pixels — that
+        # way the bars can't clip no matter how the fonts render.
+        self.root.update_idletasks()
+        h = self.root.winfo_reqheight() + PAD
+        if h < HEADER_H + 56:
+            h = HEADER_H + 56
         x, y = self._load_pos()
         if x is None:
             sw = self.root.winfo_screenwidth()
@@ -166,6 +204,25 @@ class Widget:
             pass
 
     # ---------- data ----------
+    def _cfg_limit(self):
+        """User-set context window from CC_CONTEXT_LIMIT or
+        ~/.claude/cc_status_config.json. Read live so editing it takes effect
+        without restarting the widget. None means 'use whatever the hook
+        recorded'."""
+        try:
+            env = os.environ.get("CC_CONTEXT_LIMIT")
+            if env:
+                return int(env)
+        except Exception:
+            pass
+        try:
+            v = json.loads(CONFIG.read_text()).get("context_limit")
+            if v:
+                return int(v)
+        except Exception:
+            pass
+        return None
+
     def _read_state(self):
         if self.demo:
             return self._demo_state()
@@ -183,17 +240,22 @@ class Widget:
         phase = (t // 4) % 4
         api_status = ["working", "waiting_approval", "waiting_approval", "done"][phase]
         return {
-            "a": {"project": "api-server", "status": api_status, "updated": time.time() - 3},
-            "b": {"project": "web-frontend", "status": "done", "updated": time.time() - 40},
-            "c": {"project": "data-pipeline", "status": "working", "updated": time.time() - 8},
-            "d": {"project": "infra-scripts", "status": "idle", "updated": time.time() - 130},
+            "a": {"project": "api-server", "status": api_status, "updated": time.time() - 3,
+                  "tokens": 178_000, "context_limit": 200_000},
+            "b": {"project": "web-frontend", "status": "done", "updated": time.time() - 40,
+                  "tokens": 132_000, "context_limit": 200_000},
+            "c": {"project": "data-pipeline", "status": "working", "updated": time.time() - 8,
+                  "tokens": 46_000, "context_limit": 200_000},
+            "d": {"project": "infra-scripts", "status": "idle", "updated": time.time() - 130,
+                  "tokens": 9_500, "context_limit": 200_000},
         }
 
     # ---------- rendering ----------
     def _make_row(self, sid):
-        f = tk.Frame(self.body, bg=ROW_BG, height=ROW_H)
+        # No fixed height / pack_propagate(False): let the row grow to fit its
+        # name + status + bar so nothing ever clips.
+        f = tk.Frame(self.body, bg=ROW_BG)
         f.pack(fill="x", padx=PAD, pady=(PAD, 0))
-        f.pack_propagate(False)
 
         dot = tk.Canvas(f, width=16, height=16, bg=ROW_BG, highlightthickness=0)
         oval = dot.create_oval(3, 3, 14, 14, fill="#555", outline="")
@@ -204,23 +266,49 @@ class Widget:
 
         name = tk.Label(text_col, text="", bg=ROW_BG, fg=TEXT,
                         font=self.font_name, anchor="w")
-        name.pack(fill="x")
+        name.pack(fill="x", pady=(8, 0))
         status = tk.Label(text_col, text="", bg=ROW_BG, fg=MUTED,
                           font=self.font_status, anchor="w")
         status.pack(fill="x")
+
+        # context-fullness bar + "27k / 200k" readout
+        bar_wrap = tk.Frame(text_col, bg=ROW_BG)
+        bar_wrap.pack(fill="x", pady=(6, 8))
+        tok_lbl = tk.Label(bar_wrap, text="", bg=ROW_BG, fg=MUTED,
+                           font=self.font_small, anchor="e")
+        tok_lbl.pack(side="right", padx=(8, 2))
+        bar = tk.Canvas(bar_wrap, height=6, bg=ROW_BG, highlightthickness=0)
+        bar.pack(side="left", fill="x", expand=True)
+        bar_track = bar.create_rectangle(0, 0, 0, 6, fill=BAR_TRACK, outline="")
+        bar_fill = bar.create_rectangle(0, 0, 0, 6, fill=BAR_OK, outline="")
+        bar.bind("<Configure>", lambda e, s=sid: self._draw_bar(s))
 
         elapsed = tk.Label(f, text="", bg=ROW_BG, fg=MUTED,
                            font=self.font_small, anchor="e")
         elapsed.pack(side="right", padx=10)
 
         widgets = {"frame": f, "dot": dot, "oval": oval,
-                   "name": name, "status": status, "elapsed": elapsed}
+                   "name": name, "status": status, "elapsed": elapsed,
+                   "bar": bar, "bar_track": bar_track, "bar_fill": bar_fill,
+                   "tok_lbl": tok_lbl, "pct": 0.0, "bar_color": BAR_OK}
         self.rows[sid] = widgets
         return widgets
+
+    def _draw_bar(self, sid):
+        w = self.rows.get(sid)
+        if not w:
+            return
+        c = w["bar"]
+        width = max(1, c.winfo_width())
+        pct = max(0.0, min(1.0, w.get("pct", 0.0)))
+        c.coords(w["bar_track"], 0, 0, width, 6)
+        c.coords(w["bar_fill"], 0, 0, int(width * pct), 6)
+        c.itemconfig(w["bar_fill"], fill=w.get("bar_color", BAR_OK))
 
     def _refresh(self):
         state = self._read_state()
         now = time.time()
+        cfg_limit = self._cfg_limit()
 
         # filter out stale entries
         items = [
@@ -254,6 +342,27 @@ class Widget:
             w["status"].config(text=LABELS.get(st, st),
                                fg=color if st == "waiting_approval" else MUTED)
             w["elapsed"].config(text=fmt_elapsed(now - rec.get("updated", now)))
+
+            tokens = rec.get("tokens")
+            if tokens:
+                # Resolve the window live, so even a stale/idle session's bar is
+                # right without waiting for its next hook event:
+                #   1. explicit config override
+                #   2. guess from the model name (recomputed every refresh)
+                #   3. whatever the hook last recorded
+                limit = (cfg_limit
+                         or limit_for_model(rec.get("model"))
+                         or rec.get("context_limit") or 200_000)
+                if tokens > limit:
+                    limit = 1_000_000
+                w["pct"] = tokens / limit
+                w["bar_color"] = bar_color(w["pct"])
+                w["tok_lbl"].config(
+                    text=f"{fmt_tokens(tokens)} / {fmt_tokens(limit)}")
+            else:
+                w["pct"] = 0.0
+                w["tok_lbl"].config(text="")
+            self._draw_bar(sid)
 
         n_waiting = sum(1 for _, r in items if r.get("status") == "waiting_approval")
         title = "Claude Code"
