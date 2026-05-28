@@ -39,6 +39,98 @@ def read_stdin_json():
         return {}
 
 
+def context_tokens(transcript_path):
+    """Return (tokens, model) for the most recent assistant turn in the
+    transcript, where tokens is the size of that request's prompt:
+    input + cache_creation + cache_read. That's the "context window used"
+    figure. Returns (None, None) if we can't read it."""
+    if not transcript_path:
+        return None, None
+    try:
+        p = pathlib.Path(os.path.expanduser(str(transcript_path)))
+        if not p.exists():
+            return None, None
+        # Only scan the tail of large transcripts — the latest usage is at the
+        # end, and full files can be many MB.
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > 1_000_000:
+                f.seek(-1_000_000, os.SEEK_END)
+                f.readline()  # drop the partial first line
+            blob = f.read()
+
+        last, model = None, None
+        for raw in blob.splitlines():
+            if b'"usage"' not in raw:
+                continue
+            try:
+                obj = json.loads(raw.decode("utf-8", "ignore"))
+            except Exception:
+                continue
+            if obj.get("type") != "assistant":
+                continue
+            msg = obj.get("message") or {}
+            u = msg.get("usage")
+            if isinstance(u, dict):
+                last = u
+                model = msg.get("model") or model
+        if not last:
+            return None, model
+        tok = ((last.get("input_tokens") or 0)
+               + (last.get("cache_creation_input_tokens") or 0)
+               + (last.get("cache_read_input_tokens") or 0))
+        return tok, model
+    except Exception:
+        return None, None
+
+
+CONFIG = pathlib.Path(os.path.expanduser("~/.claude/cc_status_config.json"))
+
+
+def configured_limit():
+    """User-set context window, in order of precedence:
+      1. CC_CONTEXT_LIMIT env var
+      2. "context_limit" in ~/.claude/cc_status_config.json
+    The model string in transcripts never carries the [1m] suffix and the
+    window size isn't persisted anywhere a hook can read, so it can't be
+    auto-detected — this knob is how you tell it you're on the 1M window."""
+    try:
+        env = os.environ.get("CC_CONTEXT_LIMIT")
+        if env:
+            return int(env)
+    except Exception:
+        pass
+    try:
+        cfg = json.loads(CONFIG.read_text())
+        v = cfg.get("context_limit")
+        if v:
+            return int(v)
+    except Exception:
+        pass
+    return None
+
+
+def default_limit_for_model(model):
+    """Best-guess window from the model name. Opus 4.8 is offered only as a
+    1M-context model (no 200k variant in the picker), so default it to 1M.
+    Sonnet ships both a 200k default and a separate 1M variant that the
+    transcript can't distinguish, so it stays at 200k unless configured."""
+    m = (model or "").lower()
+    if "[1m]" in m or "opus-4-8" in m:
+        return 1_000_000
+    return 200_000
+
+
+def context_limit(model, tokens):
+    """Context window size in tokens. Uses the user-configured limit if set,
+    else a per-model default, bumped to 1M whenever observed tokens exceed the
+    assumed limit (a safety net so the bar never pins at 100%)."""
+    limit = configured_limit() or default_limit_for_model(model)
+    if tokens and tokens > limit:
+        limit = 1_000_000
+    return limit
+
+
 def classify(label, data):
     """Decide the status. An explicit, valid label always wins; otherwise
     infer from the hook event name and (for notifications) the message."""
@@ -87,6 +179,15 @@ def update_state(sid, record, remove=False):
         if remove:
             state.pop(sid, None)
         else:
+            # Not every hook event carries a transcript (e.g. notifications),
+            # so carry the last known token count forward instead of blanking
+            # the bar between turns.
+            if isinstance(record, dict) and record.get("tokens") is None:
+                prev = state.get(sid)
+                if isinstance(prev, dict):
+                    record["tokens"] = prev.get("tokens")
+                    record["context_limit"] = prev.get("context_limit")
+                    record["model"] = record.get("model") or prev.get("model")
             state[sid] = record
 
         f.seek(0)
@@ -114,12 +215,17 @@ def main():
     # session_start is shown the same as "working"
     display_status = "working" if status == "session_start" else status
 
+    tokens, model = context_tokens(data.get("transcript_path"))
+
     record = {
         "project": project,
         "cwd": str(cwd),
         "status": display_status,
         "message": data.get("message", ""),
         "updated": time.time(),
+        "tokens": tokens,
+        "context_limit": context_limit(model, tokens) if tokens else None,
+        "model": model,
     }
     update_state(sid, record)
 
